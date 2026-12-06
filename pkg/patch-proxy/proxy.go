@@ -51,8 +51,9 @@ type Proxy struct {
 	ln       net.Listener
 	stopOnce sync.Once
 	wg       sync.WaitGroup
-	ec2bFile string      // CyreneHook.dll hand-off: raw Ec2b blob from query_gateway ("" disables)
-	ec2bDone atomic.Bool // capture is one-shot
+	ec2bFile        string        // CyreneHook.dll hand-off: raw Ec2b blob from query_gateway ("" disables)
+	ec2bDone        atomic.Bool   // capture is one-shot
+	launcherTokenFn func() string // optional BassaPS Launcher auth token provider for appLoginByPassword
 }
 
 // New creates a Proxy that forwards intercepted traffic to targetURL.
@@ -101,6 +102,11 @@ func (p *Proxy) CA() *caState { return p.ca }
 // can read it — the DLL's own in-process HTTP capture never sees this proxy's
 // MITM'd traffic. Empty path disables capture.
 func (p *Proxy) SetEc2bFile(path string) { p.ec2bFile = path }
+
+// SetLauncherTokenProvider registers a callback returning the signed-in
+// BassaPS Launcher session token. The token is attached ONLY to redirected
+// POST login requests sent to the configured private-server target.
+func (p *Proxy) SetLauncherTokenProvider(fn func() string) { p.launcherTokenFn = fn }
 
 // captureEc2b extracts the Ec2b blob from a buffered query_gateway body and
 // writes it atomically (temp + rename) so the DLL never reads a partial file.
@@ -261,7 +267,8 @@ func (p *Proxy) forward(w io.Writer, req *http.Request, isTLS bool, mitmHost str
 		scheme = "https"
 	}
 	outHost := host
-	if p.matchRedirect(hostname) {
+	redirected := p.matchRedirect(hostname)
+	if redirected {
 		outHost = p.target.Host
 		if s := p.target.Scheme; s != "" {
 			scheme = s
@@ -283,6 +290,12 @@ func (p *Proxy) forward(w io.Writer, req *http.Request, isTLS bool, mitmHost str
 		Host:          outHost,
 	}
 	outReq.Header.Del("Proxy-Connection")
+	outReq.Header.Del(launcherTokenHeader)
+	if p.launcherTokenFn != nil && shouldAttachLauncherToken(redirected, req.Method, req.URL.Path) {
+		if tok := strings.TrimSpace(p.launcherTokenFn()); isValidLauncherToken(tok) {
+			outReq.Header.Set(launcherTokenHeader, tok)
+		}
+	}
 
 	// When patching response bodies (or capturing the Ec2b key) drop
 	// Accept-Encoding so Go's transport hands us the decompressed body.
@@ -377,3 +390,32 @@ type bufferedConn struct {
 }
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+const launcherTokenHeader = "X-Bassaps-Launcher-Token"
+
+func shouldAttachLauncherToken(redirected bool, method, path string) bool {
+	if !redirected || !strings.EqualFold(method, http.MethodPost) {
+		return false
+	}
+	switch strings.ToLower(path) {
+	case "/hkrpg_global/account/ma-passport/api/apploginbypassword",
+		"/account/ma-passport/api/apploginbypassword",
+		"/hkrpg_global/mdk/shield/api/login":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidLauncherToken(tok string) bool {
+	if len(tok) != 64 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
